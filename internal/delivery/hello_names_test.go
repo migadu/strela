@@ -273,32 +273,26 @@ func TestHelloNamesRefresh(t *testing.T) {
 	}
 	h := newHelloNames([]string{ip}, discardLogger())
 	t.Cleanup(h.stop)
-	h.resolver = r
+	ctx := t.Context()
 
-	if failed := h.refresh(h.sourceIPs); len(failed) != 0 || h.get(ip) != "out-1.example.com" {
+	if failed := h.refresh(ctx, r, h.sourceIPs); len(failed) != 0 || h.get(ip) != "out-1.example.com" {
 		t.Fatalf("after success: name = %q, failed = %v", h.get(ip), failed)
 	}
 
 	r.setErr(ip, errHelloServfail)
-	if failed := h.refresh(h.sourceIPs); !reflect.DeepEqual(failed, []string{ip}) || h.get(ip) != "out-1.example.com" {
+	if failed := h.refresh(ctx, r, h.sourceIPs); !reflect.DeepEqual(failed, []string{ip}) || h.get(ip) != "out-1.example.com" {
 		t.Errorf("after PTR failure: name = %q, failed = %v, want the name kept and %s failed", h.get(ip), failed, ip)
 	}
 
 	r.setErr(ip, nil)
 	r.setErr("ip4 out-1.example.com.", errors.New("network is unreachable"))
-	if failed := h.refresh(h.sourceIPs); !reflect.DeepEqual(failed, []string{ip}) || h.get(ip) != "out-1.example.com" {
+	if failed := h.refresh(ctx, r, h.sourceIPs); !reflect.DeepEqual(failed, []string{ip}) || h.get(ip) != "out-1.example.com" {
 		t.Errorf("after address failure: name = %q, failed = %v, want the name kept and %s failed", h.get(ip), failed, ip)
 	}
 
 	r.setErr("ip4 out-1.example.com.", errHelloNotFound)
-	if failed := h.refresh(h.sourceIPs); len(failed) != 0 || h.get(ip) != "" {
+	if failed := h.refresh(ctx, r, h.sourceIPs); len(failed) != 0 || h.get(ip) != "" {
 		t.Errorf("after name was removed from DNS: name = %q, failed = %v, want no name", h.get(ip), failed)
-	}
-
-	// A result from a resolver that was replaced meanwhile must not be stored.
-	h.set(&fakeHelloResolver{}, ip, "stale.example.com")
-	if got := h.get(ip); got != "" {
-		t.Errorf("stale result stored: %q", got)
 	}
 }
 
@@ -319,14 +313,14 @@ func TestHelloNamesRetryAfterInvalidation(t *testing.T) {
 			}
 			h := newHelloNames([]string{ip}, discardLogger())
 			t.Cleanup(h.stop)
-			h.resolver = r
-			h.set(r, ip, "old.example.com")
-			failed := h.refresh(h.sourceIPs)
+			ctx := t.Context()
+			h.set(ctx, ip, "old.example.com")
+			failed := h.refresh(ctx, r, h.sourceIPs)
 			if got := h.get(ip); got != "" || !slices.Equal(failed, []string{ip}) {
 				t.Errorf("after invalidation: name = %q, failed = %v, want fallback and retry", got, failed)
 			}
 			r.setErr("ip4 new.example.com.", nil)
-			h.refresh(failed)
+			h.refresh(ctx, r, failed)
 			if got := h.get(ip); got != "new.example.com" {
 				t.Errorf("after retry: name = %q, want new.example.com", got)
 			}
@@ -373,6 +367,60 @@ func TestHelloNamesRetriesOnlyFailed(t *testing.T) {
 	time.Sleep(5 * h.retryInterval)
 	if q := r.takeQueries(); len(q) != 0 {
 		t.Errorf("unexpected lookups after all succeeded: %v", q)
+	}
+}
+
+// A PTR socket read can remain blocked until its deadline even after cancellation.
+type blockedHelloResolver struct {
+	fakeHelloResolver
+	started chan context.Context
+	release chan struct{}
+}
+
+func (r *blockedHelloResolver) LookupAddr(ctx context.Context, ip string) ([]string, error) {
+	r.started <- ctx
+	<-r.release
+	return r.fakeHelloResolver.LookupAddr(ctx, ip)
+}
+
+func TestHelloNamesReloadDuringRefresh(t *testing.T) {
+	const ip = "192.0.2.1"
+	old := &blockedHelloResolver{
+		started: make(chan context.Context, 1),
+		release: make(chan struct{}),
+	}
+	defer close(old.release)
+	h := newHelloNames([]string{ip}, discardLogger())
+	t.Cleanup(h.stop)
+	h.enable(old)
+
+	var oldCtx context.Context
+	select {
+	case oldCtx = <-old.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old resolver did not start")
+	}
+
+	// The replacement must finish before the old PTR lookup returns.
+	go h.enable(&fakeHelloResolver{
+		ptr:   map[string][]string{ip: {"new.example.com."}},
+		addrs: map[string][]string{"ip4 new.example.com.": {ip}},
+	})
+	select {
+	case <-h.firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("new refresh blocked by old PTR lookup")
+	}
+	if got := h.get(ip); got != "new.example.com" {
+		t.Fatalf("after reload: name = %q, want new.example.com", got)
+	}
+	if oldCtx.Err() == nil {
+		t.Error("reload did not cancel the old lookup")
+	}
+	// A late result from the replaced resolver cannot overwrite the new name.
+	h.set(oldCtx, ip, "stale.example.com")
+	if got := h.get(ip); got != "new.example.com" {
+		t.Errorf("stale result stored: %q", got)
 	}
 }
 
