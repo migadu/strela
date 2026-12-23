@@ -23,8 +23,8 @@ const (
 	// helloStartupWait bounds how long startup waits for the first lookups, so
 	// that a broken resolver delays the server but does not prevent it starting.
 	helloStartupWait = 10 * time.Second
-	// helloLookupWorkers limits concurrent lookups per refresh. On reload,
-	// canceled socket reads can briefly overlap the new refresh.
+	// helloLookupWorkers limits concurrent lookups across all refreshes,
+	// including canceled lookups that have not returned yet.
 	helloLookupWorkers = 16
 	// helloLogSampleSize limits how many source IPs a single log line lists.
 	helloLogSampleSize = 10
@@ -46,6 +46,7 @@ type helloResolver interface {
 type helloNames struct {
 	logger    *slog.Logger
 	sourceIPs []string
+	slots     chan struct{}
 
 	mu            sync.RWMutex // protects cancelRefresh and names
 	cancelRefresh context.CancelFunc
@@ -66,6 +67,7 @@ func newHelloNames(sourceIPs []string, logger *slog.Logger) *helloNames {
 	return &helloNames{
 		logger:          logger,
 		sourceIPs:       sourceIPs,
+		slots:           make(chan struct{}, helloLookupWorkers),
 		names:           make(map[string]string),
 		refreshInterval: helloRefreshInterval,
 		retryInterval:   helloRetryInterval,
@@ -91,8 +93,7 @@ func (h *helloNames) enable(resolver helloResolver) {
 		h.logger.Warn("hello_from_ptr has no effect without source_ips_v4 or source_ips_v6, using hello_hostname")
 	}
 
-	// A PTR read can stay blocked until its socket deadline despite cancellation.
-	// Start the new loop without waiting for the old workers to exit.
+	// Start immediately. If all workers are busy, wait only for a free slot.
 	recovery.SafeGo(h.logger, "hello-names-refresh", func() {
 		h.run(ctx, resolver)
 	})
@@ -182,19 +183,18 @@ func (h *helloNames) refresh(ctx context.Context, resolver helloResolver, source
 	)
 
 	// One goroutine per lookup, so that a panic only loses that single result.
-	slots := make(chan struct{}, helloLookupWorkers)
 	var wg sync.WaitGroup
 feed:
 	for _, ip := range sourceIPs {
 		select {
-		case slots <- struct{}{}:
+		case h.slots <- struct{}{}:
 		case <-ctx.Done():
 			break feed
 		}
 		wg.Add(1)
 		recovery.SafeGo(h.logger, "hello-names-lookup", func() {
 			defer func() {
-				<-slots
+				<-h.slots
 				wg.Done()
 			}()
 			current := h.get(ip)
