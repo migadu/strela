@@ -23,8 +23,8 @@ const (
 	// helloStartupWait bounds how long startup waits for the first lookups, so
 	// that a broken resolver delays the server but does not prevent it starting.
 	helloStartupWait = 10 * time.Second
-	// helloLookupWorkers limits concurrent lookups: source IP subnets expand to
-	// up to 1024 addresses each.
+	// helloLookupWorkers limits concurrent lookups per refresh. On reload,
+	// canceled socket reads can briefly overlap the new refresh.
 	helloLookupWorkers = 16
 	// helloLogSampleSize limits how many source IPs a single log line lists.
 	helloLogSampleSize = 10
@@ -47,16 +47,15 @@ type helloNames struct {
 	logger    *slog.Logger
 	sourceIPs []string
 
-	mu       sync.RWMutex  // protects resolver and names
-	resolver helloResolver // nil while hello_from_ptr is disabled
-	names    map[string]string
+	mu            sync.RWMutex // protects cancelRefresh and names
+	cancelRefresh context.CancelFunc
+	names         map[string]string
 
 	refreshInterval time.Duration // helloRefreshInterval, shorter in tests
 	retryInterval   time.Duration // helloRetryInterval, shorter in tests
 
-	startOnce sync.Once
+	firstOnce sync.Once
 	firstDone chan struct{} // closed when the first refresh has finished
-	wake      chan struct{} // requests an immediate full refresh
 
 	ctx    context.Context // cancelled by stop
 	cancel context.CancelFunc
@@ -71,7 +70,6 @@ func newHelloNames(sourceIPs []string, logger *slog.Logger) *helloNames {
 		refreshInterval: helloRefreshInterval,
 		retryInterval:   helloRetryInterval,
 		firstDone:       make(chan struct{}),
-		wake:            make(chan struct{}, 1),
 		ctx:             ctx,
 		cancel:          cancel,
 	}
@@ -82,19 +80,21 @@ func newHelloNames(sourceIPs []string, logger *slog.Logger) *helloNames {
 // wait for the lookups; see waitFirst.
 func (h *helloNames) enable(resolver helloResolver) {
 	h.mu.Lock()
-	h.resolver = resolver
+	if h.cancelRefresh != nil {
+		h.cancelRefresh()
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	h.cancelRefresh = cancel
 	h.mu.Unlock()
 
 	if len(h.sourceIPs) == 0 {
 		h.logger.Warn("hello_from_ptr has no effect without source_ips_v4 or source_ips_v6, using hello_hostname")
 	}
 
-	select {
-	case h.wake <- struct{}{}:
-	default: // a refresh is already requested
-	}
-	h.startOnce.Do(func() {
-		recovery.SafeGo(h.logger, "hello-names-refresh", h.run)
+	// A PTR read can stay blocked until its socket deadline despite cancellation.
+	// Start the new loop without waiting for the old workers to exit.
+	recovery.SafeGo(h.logger, "hello-names-refresh", func() {
+		h.run(ctx, resolver)
 	})
 }
 
@@ -102,7 +102,10 @@ func (h *helloNames) enable(resolver helloResolver) {
 func (h *helloNames) disable() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.resolver = nil
+	if h.cancelRefresh != nil {
+		h.cancelRefresh()
+		h.cancelRefresh = nil
+	}
 	clear(h.names)
 }
 
@@ -131,52 +134,41 @@ func (h *helloNames) get(sourceIP string) string {
 	return h.names[sourceIP]
 }
 
-// run refreshes all names whenever woken and every refreshInterval. In
-// between, only source IPs whose lookup failed transiently are retried.
-func (h *helloNames) run() {
-	var failed []string
-	nextFull := time.Now().Add(h.refreshInterval) // the first one is requested by enable
-	firstRefresh := true
+// run refreshes all names immediately and every refreshInterval until the next
+// config change or shutdown. In between it retries only transient failures.
+func (h *helloNames) run(ctx context.Context, resolver helloResolver) {
+	ips := h.sourceIPs
+	nextFull := time.Now().Add(h.refreshInterval)
+	for ctx.Err() == nil {
+		failed := h.refresh(ctx, resolver, ips)
+		if ctx.Err() != nil {
+			return
+		}
+		h.firstOnce.Do(func() { close(h.firstDone) })
 
-	for {
 		wait := time.Until(nextFull)
 		if len(failed) > 0 {
 			wait = min(wait, h.retryInterval)
 		}
 		timer := time.NewTimer(wait)
-
-		var full bool
 		select {
-		case <-h.ctx.Done():
+		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-h.wake:
-			timer.Stop()
-			full = true
 		case <-timer.C:
-			full = !time.Now().Before(nextFull)
 		}
 
-		if full {
-			nextFull = time.Now().Add(h.refreshInterval)
-			failed = h.refresh(h.sourceIPs)
-		} else {
-			failed = h.refresh(failed)
-		}
-
-		if firstRefresh {
-			firstRefresh = false
-			close(h.firstDone)
+		ips = failed
+		if now := time.Now(); !now.Before(nextFull) {
+			nextFull = now.Add(h.refreshInterval)
+			ips = h.sourceIPs
 		}
 	}
 }
 
 // refresh looks up the names of the given source IPs and returns those whose
-// lookup failed transiently. It does nothing while disabled.
-func (h *helloNames) refresh(sourceIPs []string) []string {
-	h.mu.RLock()
-	resolver := h.resolver
-	h.mu.RUnlock()
+// lookup failed transiently.
+func (h *helloNames) refresh(ctx context.Context, resolver helloResolver, sourceIPs []string) []string {
 	if resolver == nil || len(sourceIPs) == 0 {
 		return nil
 	}
@@ -196,7 +188,7 @@ feed:
 	for _, ip := range sourceIPs {
 		select {
 		case slots <- struct{}{}:
-		case <-h.ctx.Done():
+		case <-ctx.Done():
 			break feed
 		}
 		wg.Add(1)
@@ -206,9 +198,12 @@ feed:
 				wg.Done()
 			}()
 			current := h.get(ip)
-			name, err := lookupHelloName(h.ctx, resolver, ip, current)
+			if ctx.Err() != nil {
+				return
+			}
+			name, err := lookupHelloName(ctx, resolver, ip, current)
 			if name != current {
-				h.set(resolver, ip, name)
+				h.set(ctx, ip, name)
 			}
 
 			resultMu.Lock()
@@ -226,8 +221,8 @@ feed:
 	}
 	wg.Wait()
 
-	if h.ctx.Err() != nil {
-		return nil // shutting down; the failures are ours, not the resolver's
+	if ctx.Err() != nil {
+		return nil // reloaded, disabled or stopped
 	}
 
 	h.logger.Info("looked up PTR names of source IPs for EHLO",
@@ -244,12 +239,12 @@ feed:
 	return failed
 }
 
-// set stores the name looked up with resolver; an empty name removes the entry.
-// The result is dropped if the resolver was replaced or disabled meanwhile.
-func (h *helloNames) set(resolver helloResolver, sourceIP, name string) {
+// set stores the name or removes it when empty. Check cancellation under the
+// same lock as reload so a late result cannot overwrite the new loop's work.
+func (h *helloNames) set(ctx context.Context, sourceIP, name string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.resolver != resolver {
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -317,6 +312,9 @@ func lookupHelloName(ctx context.Context, resolver helloResolver, sourceIP, curr
 
 	var transientErr error
 	for _, name := range candidates {
+		if err := ctx.Err(); err != nil {
+			return current, err
+		}
 		// The trailing dot keeps the resolver from applying search domains.
 		ips, err := resolver.LookupIP(ctx, network, name+".")
 		if err != nil {
