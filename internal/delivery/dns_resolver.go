@@ -173,6 +173,34 @@ func (d *DNSResolver) LookupHost(ctx context.Context, host string) ([]string, er
 	return addrs, nil
 }
 
+// helloNetResolver gives each EHLO lookup its own DNS sockets. A resolver can
+// otherwise leave a read running until its deadline after a config reload,
+// even after LookupIP has returned. Use the Go resolver so Dial also sees
+// queries to the system nameservers when no custom servers are configured.
+func (d *DNSResolver) helloNetResolver(ctx context.Context, name string) *net.Resolver {
+	base := d.netResolver(name)
+	dial := base.Dial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	return &net.Resolver{
+		PreferGo:     true,
+		StrictErrors: base.StrictErrors,
+		Dial: func(dialCtx context.Context, network, server string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			conn, err := dial(dialCtx, network, server)
+			if err != nil {
+				return nil, err
+			}
+			// Keep the original connection so net.Resolver recognizes UDP.
+			context.AfterFunc(ctx, func() { conn.Close() })
+			return conn, nil
+		},
+	}
+}
+
 // LookupIP performs an address lookup for one address family ("ip4" for A, "ip6"
 // for AAAA) with timeout and custom resolver support. Unlike LookupHost, it does
 // not hide a failed lookup in one family behind a successful one in the other.
@@ -180,7 +208,7 @@ func (d *DNSResolver) LookupIP(ctx context.Context, network, host string) ([]net
 	timeoutCtx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 
-	ips, err := d.netResolver(host).LookupIP(timeoutCtx, network, host)
+	ips, err := d.helloNetResolver(timeoutCtx, host).LookupIP(timeoutCtx, network, host)
 	if err != nil {
 		return nil, fmt.Errorf("%s lookup failed: %w", network, d.resolverError(err))
 	}
@@ -195,7 +223,7 @@ func (d *DNSResolver) LookupAddr(ctx context.Context, ip string) ([]string, erro
 	timeoutCtx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 
-	names, err := d.netResolver(ip).LookupAddr(timeoutCtx, ip)
+	names, err := d.helloNetResolver(timeoutCtx, ip).LookupAddr(timeoutCtx, ip)
 	// If some of the records are malformed, the valid ones are returned along
 	// with an error.
 	if err != nil && len(names) == 0 {

@@ -25,6 +25,7 @@ type fakeDNSServer struct {
 	addr        string
 	txt         map[string][]string                  // FQDN (lowercase, trailing dot) -> strings of one TXT record
 	truncateUDP bool                                 // answer UDP queries with the TC bit set and no records
+	onTCPQuery  func(net.Conn)                       // optional handler after reading the first TCP query
 	records     map[string][]dnsmessage.ResourceBody // FQDN -> PTR, A and AAAA records
 	servfail    map[dnsmessage.Type]bool             // query types answered with SERVFAIL
 	udpQueries  atomic.Int32
@@ -110,6 +111,10 @@ func (s *fakeDNSServer) handleTCP(conn net.Conn) {
 			return
 		}
 		s.tcpQueries.Add(1)
+		if s.onTCPQuery != nil {
+			s.onTCPQuery(conn)
+			return
+		}
 		resp := s.respond(query, false)
 		if resp == nil {
 			return
@@ -150,6 +155,8 @@ func (s *fakeDNSServer) respond(query []byte, overUDP bool) []byte {
 	switch {
 	case s.servfail[q.Type]:
 		resp.Header.RCode = dnsmessage.RCodeServerFailure
+	case overUDP && s.truncateUDP:
+		resp.Header.Truncated = true
 	case foundBodies:
 		for _, body := range bodies {
 			if recordType(body) == q.Type {
@@ -163,8 +170,6 @@ func (s *fakeDNSServer) respond(query []byte, overUDP bool) []byte {
 		resp.Header.RCode = dnsmessage.RCodeNameError
 	case q.Type != dnsmessage.TypeTXT:
 		// Name exists but has no records of this type (NODATA)
-	case overUDP && s.truncateUDP:
-		resp.Header.Truncated = true
 	default:
 		resp.Answers = []dnsmessage.Resource{{
 			Header: dnsmessage.ResourceHeader{

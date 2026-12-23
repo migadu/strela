@@ -424,6 +424,135 @@ func TestHelloNamesReloadDuringRefresh(t *testing.T) {
 	}
 }
 
+// Each reload leaves one uncooperative lookup behind. All refreshes must
+// share the worker budget, including those whose contexts were canceled.
+func TestHelloNamesRepeatedReloadsBoundLookups(t *testing.T) {
+	const ip = "192.0.2.1"
+	old := &blockedHelloResolver{
+		started: make(chan context.Context, 1),
+		release: make(chan struct{}),
+	}
+	defer close(old.release)
+	h := newHelloNames([]string{ip}, discardLogger())
+	t.Cleanup(h.stop)
+	for i := range helloLookupWorkers {
+		h.enable(old)
+		select {
+		case <-old.started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("lookup %d failed to start", i+1)
+		}
+	}
+
+	// With all slots occupied, a canceled waiter must exit without querying.
+	waiter := &fakeHelloResolver{}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		h.refresh(ctx, waiter, h.sourceIPs)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled refresh still waiting for a slot")
+	}
+	if q := waiter.takeQueries(); len(q) != 0 {
+		t.Fatalf("exceeded the limit of %d blocked lookups: %v", helloLookupWorkers, q)
+	}
+
+	// Just one free slot must suffice for the latest refresh to make progress.
+	h.enable(&fakeHelloResolver{
+		ptr:   map[string][]string{ip: {"new.example.com."}},
+		addrs: map[string][]string{"ip4 new.example.com.": {ip}},
+	})
+	old.release <- struct{}{}
+	waitForHello(t, "the latest refresh after freeing one worker", func() bool {
+		return h.get(ip) == "new.example.com"
+	})
+}
+
+// Even with every worker waiting on a silent DNS server, reloading with a
+// working resolver must not have to wait for the old socket deadlines.
+func TestHelloNamesReloadWithAllWorkersBlocked(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	var ips []string
+	for i := range helloLookupWorkers {
+		ips = append(ips, netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}).String())
+	}
+	h := newHelloNames(ips, discardLogger())
+	t.Cleanup(h.stop)
+	h.enable(NewDNSResolver(&config.DNSConfig{
+		Resolvers: []string{pc.LocalAddr().String()}, TimeoutSeconds: 30,
+	}, discardLogger()))
+	pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 4096)
+	for i := range ips {
+		if _, _, err := pc.ReadFrom(buf); err != nil {
+			t.Fatalf("waiting for PTR query %d: %v", i+1, err)
+		}
+	}
+	h.enable(&fakeHelloResolver{
+		ptr:   map[string][]string{ips[0]: {"new.example.com."}},
+		addrs: map[string][]string{"ip4 new.example.com.": {ips[0]}},
+	})
+	select {
+	case <-h.firstDone:
+		if got := h.get(ips[0]); got != "new.example.com" {
+			t.Fatalf("after reload: name = %q, want new.example.com", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old DNS reads still occupy all workers")
+	}
+	waitForHello(t, "all DNS workers to exit", func() bool { return len(h.slots) == 0 })
+}
+
+// LookupIP can return on cancellation while a background read is still
+// blocked. Observe the socket from the server side for both query types.
+func TestHelloDNSCancellationClosesTCP(t *testing.T) {
+	for _, kind := range []string{"PTR", "A"} {
+		t.Run(kind, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			closed := make(chan error, 1)
+			srv := &fakeDNSServer{truncateUDP: true, onTCPQuery: func(conn net.Conn) {
+				started <- struct{}{}
+				_, err := conn.Read(make([]byte, 1))
+				closed <- err
+			}}
+			srv.start(t)
+			resolver := newTXTTestResolver(srv.addr)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() {
+				if kind == "PTR" {
+					resolver.LookupAddr(ctx, "192.0.2.1")
+				} else {
+					resolver.LookupIP(ctx, "ip4", "out.strela-test.invalid.")
+				}
+			}()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("resolver did not retry truncated UDP query over TCP")
+			}
+			cancel()
+			select {
+			case err := <-closed:
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("expected client to close DNS socket, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("DNS socket still open after cancellation")
+			}
+		})
+	}
+}
+
 func TestHelloNamesWaitFirstIsBounded(t *testing.T) {
 	h := newHelloNames([]string{"192.0.2.1"}, discardLogger())
 	t.Cleanup(h.stop)
