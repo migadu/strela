@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 // DNS servers.
 type DNSResolver struct {
 	resolvers  []string
+	system     *net.Resolver // optional override for system DNS
 	timeout    time.Duration
 	logger     *slog.Logger
 	currentIdx atomic.Uint32 // Round-robin counter for resolver selection
@@ -42,6 +44,9 @@ func NewDNSResolver(cfg *config.DNSConfig, logger *slog.Logger) *DNSResolver {
 // no custom resolvers are configured.
 func (d *DNSResolver) netResolver(name string) *net.Resolver {
 	if len(d.resolvers) == 0 {
+		if d.system != nil {
+			return d.system
+		}
 		return net.DefaultResolver
 	}
 	return &net.Resolver{
@@ -210,6 +215,37 @@ func (d *DNSResolver) helloNetResolver(ctx context.Context, name string) *net.Re
 // A native resolver call can outlive its caller. Share this limit across
 // resolver replacements so repeated reloads cannot accumulate blocked calls.
 var helloSystemSlots = make(chan struct{}, helloLookupWorkers)
+var helloSystemDeadlines sync.Map // lookup context -> time.Time, retained until the native call returns
+
+// forHelloCheck picks one resolver for both PTR and forward confirmation.
+// Only bypass the native resolver if every slot is held beyond its timeout.
+// A busy batch or a reload canceling healthy calls must not change DNS views.
+func (d *DNSResolver) forHelloCheck() *DNSResolver {
+	if len(d.resolvers) != 0 || len(helloSystemSlots) < cap(helloSystemSlots) {
+		return d
+	}
+	base := d.netResolver("")
+	if base.PreferGo {
+		return d
+	}
+	now := time.Now()
+	overdue := 0
+	helloSystemDeadlines.Range(func(_, deadline any) bool {
+		if now.Before(deadline.(time.Time)) {
+			return false
+		}
+		overdue++
+		return true
+	})
+	if overdue < cap(helloSystemSlots) {
+		return d
+	}
+	return &DNSResolver{
+		system:  &net.Resolver{PreferGo: true, StrictErrors: base.StrictErrors, Dial: base.Dial},
+		timeout: d.timeout,
+		logger:  d.logger,
+	}
+}
 
 // lookupHelloDNS applies one deadline to waiting for a slot and resolving.
 // Only a resolver that prefers Go is guaranteed to use the cancelable dialer.
@@ -238,8 +274,11 @@ func lookupHelloDNS[T any](ctx context.Context, d *DNSResolver, name string,
 		err   error
 	}
 	done := make(chan result, 1)
+	// Use the full DNS timeout even if the caller cancels early on reload.
+	helloSystemDeadlines.Store(ctx, time.Now().Add(d.timeout))
 	recovery.SafeGo(d.logger, "hello-system-lookup", func() {
 		defer func() { <-helloSystemSlots }()
+		defer helloSystemDeadlines.Delete(ctx)
 		if ctx.Err() != nil {
 			return
 		}
