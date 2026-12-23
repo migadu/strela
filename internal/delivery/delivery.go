@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/textproto"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,6 +93,7 @@ type Deliverer struct {
 	domainLimiters    sync.Map // map[string]*domainRateLimiter
 	metrics           DeliveryMetrics
 	pool              *ConnectionPool
+	helloNames        *helloNames // EHLO name per source IP (hello_from_ptr)
 	stopCh            chan struct{}
 }
 
@@ -163,11 +165,19 @@ func NewDeliverer(config *config.OutboundConfig, expandedIPs *config.ExpandedSou
 		arcPrivateKey:     arcPrivateKey,
 		srs:               srsInstance,
 		pool:              NewConnectionPool(config.ConnectionPoolTTLSeconds, logger),
+		helloNames:        newHelloNames(slices.Concat(ipsV4, ipsV6), logger),
 		stopCh:            make(chan struct{}),
 	}
 
 	// Start background cleanup goroutines
 	d.startCleanupRoutines()
+
+	// Look up EHLO names before the first delivery, so that source IPs do not
+	// start with hello_hostname and switch to their PTR name moments later.
+	if config.HelloFromPTR {
+		d.helloNames.enable(mxLookup.dnsResolver)
+		d.helloNames.waitFirst(helloStartupWait)
+	}
 
 	return d
 }
@@ -259,6 +269,7 @@ func (d *Deliverer) Stop() {
 
 	// Signal all background goroutines to stop
 	close(d.stopCh)
+	d.helloNames.stop()
 
 	// Close connection pool
 	if d.pool != nil {
@@ -278,12 +289,31 @@ func (d *Deliverer) getConfig() *config.OutboundConfig {
 	return d.config
 }
 
-// ReloadConfig hot-swaps the outbound configuration.
+// ReloadConfig hot-swaps the outbound configuration. With hello_from_ptr enabled
+// it also looks up the PTR names again, using the current DNS resolver, so the
+// MXLookup must be reloaded first.
 func (d *Deliverer) ReloadConfig(cfg *config.OutboundConfig) {
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
 	d.config = cfg
+	if cfg.HelloFromPTR {
+		d.helloNames.enable(d.mxLookup.dnsResolver)
+	} else {
+		d.helloNames.disable()
+	}
 	d.logger.Info("deliverer config reloaded")
+}
+
+// helloHostname returns the name to send in EHLO from sourceIP: its confirmed
+// PTR name if hello_from_ptr is enabled and there is one, else hello_hostname.
+// LMTP always uses hello_hostname, as it talks to internal servers.
+func (d *Deliverer) helloHostname(cfg *config.OutboundConfig, sourceIP, protocol string) string {
+	if cfg.HelloFromPTR && protocol != config.ProtocolLMTP && sourceIP != "" {
+		if name := d.helloNames.get(sourceIP); name != "" {
+			return name
+		}
+	}
+	return cfg.HelloHostname
 }
 
 // SetDKIMKeyStore sets the per-domain DKIM keystore. When set, messages
@@ -1353,6 +1383,8 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 		"handshake_timeout", handshakeTimeout,
 		"delivery_timeout", deliveryTimeout)
 
+	helloHostname := d.helloHostname(cfg, sourceIP, protocol)
+
 	// TLS configuration
 	// For SMTP STARTTLS, use empty ServerName to disable SNI
 	// Some SMTP servers have issues with SNI and reject the handshake
@@ -1365,7 +1397,7 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 
 	logger.Debug("TLS configuration",
 		"server_name", "(disabled for SMTP)",
-		"hello_hostname", cfg.HelloHostname,
+		"hello_hostname", helloHostname,
 		"mx_host", mxHost,
 		"target_host", host,
 		"min_version", "TLS1.2")
@@ -1424,7 +1456,7 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 			}
 
 			// Send LHLO
-			if err := writeLMTPCommand(lmtpConn, handshakePhaseTimeout, "LHLO %s", cfg.HelloHostname); err != nil {
+			if err := writeLMTPCommand(lmtpConn, handshakePhaseTimeout, "LHLO %s", helloHostname); err != nil {
 				lmtpConn.Close()
 				connClosed.Store(true)
 				resultCh <- clientResult{err: fmt.Errorf("LHLO write: %w", err)}
@@ -1446,7 +1478,7 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 
 			// Clear deadline
 			lmtpConn.SetDeadline(time.Time{})
-			logger.Info("LMTP connection established", "mx", mxHost, "hello_hostname", cfg.HelloHostname, "tls", usedTLS)
+			logger.Info("LMTP connection established", "mx", mxHost, "hello_hostname", helloHostname, "tls", usedTLS)
 			resultCh <- clientResult{conn: lmtpConn, reader: reader, usedTLS: usedTLS, err: nil}
 			return
 		}
@@ -1462,7 +1494,7 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 			}
 			// Create SMTP client on top of TLS connection (reads banner, sends EHLO)
 			client := smtp.NewClient(tlsConn)
-			if err := client.Hello(cfg.HelloHostname); err != nil {
+			if err := client.Hello(helloHostname); err != nil {
 				client.Close()
 				connClosed.Store(true)
 				resultCh <- clientResult{err: fmt.Errorf("EHLO failed over implicit TLS: %w", err)}
@@ -1471,18 +1503,18 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 			tlsConn.SetDeadline(time.Time{})
 			client.CommandTimeout = deliveryTimeout
 			client.SubmissionTimeout = deliveryTimeout
-			logger.Info("implicit TLS (SMTPS) connection established", "mx", mxHost, "hello_hostname", cfg.HelloHostname, "tls", true)
+			logger.Info("implicit TLS (SMTPS) connection established", "mx", mxHost, "hello_hostname", helloHostname, "tls", true)
 			resultCh <- clientResult{client: client, usedTLS: true, err: nil}
 			return
 		}
 
 		// SMTP mode: Try STARTTLS first (opportunistic) - this does banner + EHLO + STARTTLS
-		client, err := smtp.NewClientStartTLSWithName(conn, tlsConfig, cfg.HelloHostname)
+		client, err := smtp.NewClientStartTLSWithName(conn, tlsConfig, helloHostname)
 		if err == nil {
 			// STARTTLS succeeded - TLS handshake completed
 			client.CommandTimeout = deliveryTimeout
 			client.SubmissionTimeout = deliveryTimeout
-			logger.Info("STARTTLS connection established", "mx", mxHost, "hello_hostname", cfg.HelloHostname)
+			logger.Info("STARTTLS connection established", "mx", mxHost, "hello_hostname", helloHostname)
 			resultCh <- clientResult{client: client, usedTLS: true, err: nil}
 			return
 		}
@@ -1517,7 +1549,7 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 			// Create plaintext client (reads banner)
 			client := smtp.NewClient(newConn)
 			// Send EHLO/HELO
-			if err := client.Hello(cfg.HelloHostname); err != nil {
+			if err := client.Hello(helloHostname); err != nil {
 				client.Close()
 				resultCh <- clientResult{err: fmt.Errorf("EHLO/HELO failed: %w", err)}
 				return
@@ -1527,7 +1559,7 @@ func (d *Deliverer) dialAndHello(ctx context.Context, logger *slog.Logger, trace
 			newConn.SetDeadline(time.Time{})
 			client.CommandTimeout = deliveryTimeout
 			client.SubmissionTimeout = deliveryTimeout
-			logger.Info("plaintext SMTP connection established", "mx", mxHost, "hello_hostname", cfg.HelloHostname)
+			logger.Info("plaintext SMTP connection established", "mx", mxHost, "hello_hostname", helloHostname)
 			resultCh <- clientResult{client: client, usedTLS: false, err: nil}
 			return
 		}

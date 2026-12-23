@@ -17,6 +17,7 @@ max_concurrent_requests = 100
 source_ips_v4 = ["192.168.1.100", "192.168.1.101"]
 source_ip_selection = "round-robin"
 max_total_delivery_seconds = 30
+hello_from_ptr = true
 `
 
 	tmpFile, err := os.CreateTemp("", "config_*.toml")
@@ -55,6 +56,10 @@ max_total_delivery_seconds = 30
 
 	if config.Outbound.MaxTotalDeliverySeconds != 30 {
 		t.Errorf("Expected max_total_delivery_seconds 30, got %d", config.Outbound.MaxTotalDeliverySeconds)
+	}
+
+	if !config.Outbound.HelloFromPTR {
+		t.Error("Expected hello_from_ptr to be true")
 	}
 }
 

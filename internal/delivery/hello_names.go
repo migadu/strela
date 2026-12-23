@@ -1,0 +1,368 @@
+package delivery
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"strela/internal/recovery"
+)
+
+const (
+	// helloRefreshInterval is how often the PTR names of all source IPs are
+	// looked up again.
+	helloRefreshInterval = time.Hour
+	// helloRetryInterval is how soon source IPs whose lookup failed transiently
+	// (timeout, SERVFAIL) are retried.
+	helloRetryInterval = time.Minute
+	// helloStartupWait bounds how long startup waits for the first lookups, so
+	// that a broken resolver delays the server but does not prevent it starting.
+	helloStartupWait = 10 * time.Second
+	// helloLookupWorkers limits concurrent lookups: source IP subnets expand to
+	// up to 1024 addresses each.
+	helloLookupWorkers = 16
+	// helloLogSampleSize limits how many source IPs a single log line lists.
+	helloLogSampleSize = 10
+)
+
+// helloResolver is the part of DNSResolver needed to verify PTR names.
+type helloResolver interface {
+	LookupAddr(ctx context.Context, ip string) ([]string, error)
+	LookupIP(ctx context.Context, network, host string) ([]net.IP, error)
+}
+
+// helloNames maps each source IP to the EHLO name taken from its PTR record
+// (outbound.hello_from_ptr).
+//
+// A name is only used if it is forward-confirmed: it must resolve back to the
+// same source IP. Lookups never happen during a delivery; they run at startup,
+// on config reload and periodically in the background. A transient DNS failure
+// keeps the last confirmed name, so a source IP does not alternate between two
+// EHLO names, which receivers treat as suspicious.
+type helloNames struct {
+	logger    *slog.Logger
+	sourceIPs []string
+
+	mu       sync.RWMutex  // protects resolver and names
+	resolver helloResolver // nil while hello_from_ptr is disabled
+	names    map[string]string
+
+	refreshInterval time.Duration // helloRefreshInterval, shorter in tests
+	retryInterval   time.Duration // helloRetryInterval, shorter in tests
+
+	startOnce sync.Once
+	firstDone chan struct{} // closed when the first refresh has finished
+	wake      chan struct{} // requests an immediate full refresh
+
+	ctx    context.Context // cancelled by stop
+	cancel context.CancelFunc
+}
+
+func newHelloNames(sourceIPs []string, logger *slog.Logger) *helloNames {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &helloNames{
+		logger:          logger,
+		sourceIPs:       sourceIPs,
+		names:           make(map[string]string),
+		refreshInterval: helloRefreshInterval,
+		retryInterval:   helloRetryInterval,
+		firstDone:       make(chan struct{}),
+		wake:            make(chan struct{}, 1),
+		ctx:             ctx,
+		cancel:          cancel,
+	}
+}
+
+// enable starts looking up names with the given resolver. If already enabled,
+// it switches to the resolver and refreshes all names right away. It does not
+// wait for the lookups; see waitFirst.
+func (h *helloNames) enable(resolver helloResolver) {
+	h.mu.Lock()
+	h.resolver = resolver
+	h.mu.Unlock()
+
+	if len(h.sourceIPs) == 0 {
+		h.logger.Warn("hello_from_ptr has no effect without source_ips_v4 or source_ips_v6, using hello_hostname")
+	}
+
+	select {
+	case h.wake <- struct{}{}:
+	default: // a refresh is already requested
+	}
+	h.startOnce.Do(func() {
+		recovery.SafeGo(h.logger, "hello-names-refresh", h.run)
+	})
+}
+
+// disable stops the lookups and forgets all names.
+func (h *helloNames) disable() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.resolver = nil
+	clear(h.names)
+}
+
+// stop terminates the background refresh.
+func (h *helloNames) stop() {
+	h.cancel()
+}
+
+// waitFirst blocks until the first refresh has finished or the timeout expires.
+func (h *helloNames) waitFirst(timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-h.firstDone:
+	case <-h.ctx.Done():
+	case <-timer.C:
+		h.logger.Warn("PTR lookups for source IPs still running, using hello_hostname until they finish",
+			"waited", timeout.String())
+	}
+}
+
+// get returns the confirmed PTR name of sourceIP, or "" if there is none.
+func (h *helloNames) get(sourceIP string) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.names[sourceIP]
+}
+
+// run refreshes all names whenever woken and every refreshInterval. In
+// between, only source IPs whose lookup failed transiently are retried.
+func (h *helloNames) run() {
+	var failed []string
+	nextFull := time.Now().Add(h.refreshInterval) // the first one is requested by enable
+	firstRefresh := true
+
+	for {
+		wait := time.Until(nextFull)
+		if len(failed) > 0 {
+			wait = min(wait, h.retryInterval)
+		}
+		timer := time.NewTimer(wait)
+
+		var full bool
+		select {
+		case <-h.ctx.Done():
+			timer.Stop()
+			return
+		case <-h.wake:
+			timer.Stop()
+			full = true
+		case <-timer.C:
+			full = !time.Now().Before(nextFull)
+		}
+
+		if full {
+			nextFull = time.Now().Add(h.refreshInterval)
+			failed = h.refresh(h.sourceIPs)
+		} else {
+			failed = h.refresh(failed)
+		}
+
+		if firstRefresh {
+			firstRefresh = false
+			close(h.firstDone)
+		}
+	}
+}
+
+// refresh looks up the names of the given source IPs and returns those whose
+// lookup failed transiently. It does nothing while disabled.
+func (h *helloNames) refresh(sourceIPs []string) []string {
+	h.mu.RLock()
+	resolver := h.resolver
+	h.mu.RUnlock()
+	if resolver == nil || len(sourceIPs) == 0 {
+		return nil
+	}
+
+	var (
+		resultMu    sync.Mutex // protects the fields below
+		confirmed   int
+		unconfirmed []string
+		failed      []string
+		lastErr     error
+	)
+
+	// One goroutine per lookup, so that a panic only loses that single result.
+	slots := make(chan struct{}, helloLookupWorkers)
+	var wg sync.WaitGroup
+feed:
+	for _, ip := range sourceIPs {
+		select {
+		case slots <- struct{}{}:
+		case <-h.ctx.Done():
+			break feed
+		}
+		wg.Add(1)
+		recovery.SafeGo(h.logger, "hello-names-lookup", func() {
+			defer func() {
+				<-slots
+				wg.Done()
+			}()
+			name, err := lookupHelloName(h.ctx, resolver, ip, h.get(ip))
+			if err == nil {
+				h.set(resolver, ip, name)
+			}
+
+			resultMu.Lock()
+			defer resultMu.Unlock()
+			switch {
+			case err != nil:
+				failed = append(failed, ip)
+				lastErr = err
+			case name == "":
+				unconfirmed = append(unconfirmed, ip)
+			default:
+				confirmed++
+			}
+		})
+	}
+	wg.Wait()
+
+	if h.ctx.Err() != nil {
+		return nil // shutting down; the failures are ours, not the resolver's
+	}
+
+	h.logger.Info("looked up PTR names of source IPs for EHLO",
+		"confirmed", confirmed, "unconfirmed", len(unconfirmed), "failed", len(failed))
+	if len(unconfirmed) > 0 {
+		h.logger.Warn("source IPs without a PTR name that resolves back to them, using hello_hostname",
+			"count", len(unconfirmed), "source_ips", logSample(unconfirmed))
+	}
+	if len(failed) > 0 {
+		h.logger.Warn("PTR lookup failed for source IPs, keeping their current EHLO name",
+			"count", len(failed), "source_ips", logSample(failed),
+			"retry_in", h.retryInterval.String(), "last_error", lastErr)
+	}
+	return failed
+}
+
+// set stores the name looked up with resolver; an empty name removes the entry.
+// The result is dropped if the resolver was replaced or disabled meanwhile.
+func (h *helloNames) set(resolver helloResolver, sourceIP, name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.resolver != resolver {
+		return
+	}
+
+	old := h.names[sourceIP]
+	if name == "" {
+		delete(h.names, sourceIP)
+	} else {
+		h.names[sourceIP] = name
+	}
+
+	if old != "" && old != name {
+		h.logger.Info("EHLO name of source IP changed", "source_ip", sourceIP, "old", old, "new", name)
+	} else if old != name {
+		h.logger.Debug("EHLO name of source IP set", "source_ip", sourceIP, "name", name)
+	}
+}
+
+// lookupHelloName returns the PTR name of sourceIP that resolves back to it.
+// It returns "" if there is definitely no such name, and an error if DNS did not
+// give a definite answer. With several matching PTR names, current is preferred
+// so that the choice does not depend on the order of the DNS answer.
+func lookupHelloName(ctx context.Context, resolver helloResolver, sourceIP, current string) (string, error) {
+	addr, err := netip.ParseAddr(sourceIP)
+	if err != nil {
+		return "", nil
+	}
+	addr = addr.Unmap()
+	// Behind NAT the receiver sees another address, so the name of a private
+	// source IP could never match.
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
+		return "", nil
+	}
+
+	ptrs, err := resolver.LookupAddr(ctx, sourceIP)
+	if err != nil {
+		if isDNSNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+
+	var candidates []string
+	hasCurrent := false
+	for _, ptr := range ptrs {
+		name, ok := normalizeHelloName(ptr)
+		switch {
+		case !ok:
+		case name == current:
+			hasCurrent = true
+		default:
+			candidates = append(candidates, name)
+		}
+	}
+	slices.Sort(candidates)
+	if hasCurrent {
+		candidates = slices.Insert(candidates, 0, current)
+	}
+
+	// Query only the address family of the source IP: a combined lookup hides
+	// the failure of one family when the other one succeeds.
+	network := "ip4"
+	if addr.Is6() {
+		network = "ip6"
+	}
+
+	var transientErr error
+	for _, name := range candidates {
+		// The trailing dot keeps the resolver from applying search domains.
+		ips, err := resolver.LookupIP(ctx, network, name+".")
+		if err != nil {
+			if isDNSNotFound(err) {
+				continue
+			}
+			if name == current {
+				return "", err // do not switch to another name over a DNS hiccup
+			}
+			transientErr = err
+			continue
+		}
+		for _, ip := range ips {
+			if a, ok := netip.AddrFromSlice(ip); ok && a.Unmap() == addr {
+				return name, nil
+			}
+		}
+	}
+	return "", transientErr
+}
+
+// normalizeHelloName converts a PTR target to the form sent in EHLO and reports
+// whether it is a valid fully qualified hostname. PTR records can hold arbitrary
+// bytes, so anything but letters, digits and hyphens is rejected.
+func normalizeHelloName(ptr string) (string, bool) {
+	name := strings.ToLower(strings.TrimSuffix(ptr, "."))
+	if len(name) > 253 || !strings.Contains(name, ".") {
+		return "", false
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return "", false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for _, c := range []byte(label) {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return "", false
+			}
+		}
+	}
+	return name, true
+}
+
+// logSample returns the first few source IPs, to keep log lines short.
+func logSample(ips []string) []string {
+	return ips[:min(len(ips), helloLogSampleSize)]
+}
