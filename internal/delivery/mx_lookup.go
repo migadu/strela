@@ -8,6 +8,7 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"strela/internal/config"
@@ -23,12 +24,27 @@ var errNoMXRecords = errors.New("no MX records found")
 // MXLookup handles MX record lookups with in-memory caching.
 // It uses a custom DNS resolver with configurable servers and stores results in a sync.Map.
 type MXLookup struct {
-	dnsResolver *DNSResolver
-	logger      *slog.Logger
-	cache       sync.Map // map[string]*mxCacheEntry
+	settings atomic.Pointer[dnsSettings] // replaced by ReloadConfig during lookups
+	logger   *slog.Logger
+	cache    sync.Map // map[string]*mxCacheEntry
+	sf       singleflightGroup
+}
+
+// dnsSettings holds everything in MXLookup that comes from the [dns] config. It
+// is never modified after creation: a reload swaps in a new one. Load it once per
+// lookup, so that the resolver and TTLs used belong to the same config.
+type dnsSettings struct {
+	resolver    *DNSResolver
 	cacheTTL    time.Duration
 	negativeTTL time.Duration
-	sf          singleflightGroup
+}
+
+func newDNSSettings(dnsCfg *config.DNSConfig, logger *slog.Logger) *dnsSettings {
+	return &dnsSettings{
+		resolver:    NewDNSResolver(dnsCfg, logger),
+		cacheTTL:    time.Duration(dnsCfg.CacheTTLSeconds) * time.Second,
+		negativeTTL: time.Duration(dnsCfg.CacheNegativeTTLSeconds) * time.Second,
+	}
 }
 
 // MXRecord represents a single MX record with hostname and priority.
@@ -51,12 +67,18 @@ type mxCacheEntry struct {
 
 // NewMXLookup creates a new MX lookup service.
 func NewMXLookup(dnsCfg *config.DNSConfig, logger *slog.Logger) *MXLookup {
-	return &MXLookup{
-		dnsResolver: NewDNSResolver(dnsCfg, logger),
-		logger:      logger,
-		cacheTTL:    time.Duration(dnsCfg.CacheTTLSeconds) * time.Second,
-		negativeTTL: time.Duration(dnsCfg.CacheNegativeTTLSeconds) * time.Second,
+	m := &MXLookup{logger: logger}
+	m.settings.Store(newDNSSettings(dnsCfg, logger))
+	return m
+}
+
+// resolver returns the current DNS resolver, or nil if there is none. A config
+// reload replaces it, so call this for every lookup instead of keeping the result.
+func (m *MXLookup) resolver() *DNSResolver {
+	if s := m.settings.Load(); s != nil {
+		return s.resolver
 	}
+	return nil
 }
 
 // Lookup performs MX record lookup for a domain with in-memory caching.
@@ -96,23 +118,24 @@ func (m *MXLookup) Lookup(ctx context.Context, domain string) ([]*MXRecord, erro
 	recovery.SafeGo(m.logger, "mx-singleflight-lookup", func() {
 		result, err := m.sf.do(domain, func() ([]*MXRecord, error) {
 			m.logger.Debug("executing singleflight DNS lookup", "domain", domain)
+			settings := m.settings.Load()
 
 			// Use context.Background() to ensure one client cancelling doesn't
 			// abort the lookup for others. The resolver enforces its own timeout.
-			records, err := m.lookupDNS(context.Background(), domain)
+			records, err := m.lookupDNS(context.Background(), settings.resolver, domain)
 			if err != nil {
 				m.logger.Debug("MX lookup failed", "domain", domain, "error", err)
 				if errors.Is(err, errNoMXRecords) {
 					// Permanent: domain resolves but publishes no MX records.
 					// Cache an empty, non-error result so a cached hit is treated
 					// as a hard bounce, consistent with a fresh lookup.
-					m.storeInCache(domain, nil, nil, m.negativeTTL)
+					m.storeInCache(domain, nil, nil, settings.negativeTTL)
 				} else {
 					// Transient resolver failure (SERVFAIL, timeout, network).
 					// Cache the error so retries within the negative TTL remain
 					// retryable instead of being misclassified as a permanent
 					// "no MX records" hard bounce.
-					m.storeInCache(domain, nil, err, m.negativeTTL)
+					m.storeInCache(domain, nil, err, settings.negativeTTL)
 				}
 				return nil, err
 			}
@@ -123,7 +146,7 @@ func (m *MXLookup) Lookup(ctx context.Context, domain string) ([]*MXRecord, erro
 			})
 
 			// Store in cache
-			m.storeInCache(domain, records, nil, m.cacheTTL)
+			m.storeInCache(domain, records, nil, settings.cacheTTL)
 
 			m.logger.Info("MX lookup successful", "domain", domain, "records", len(records))
 			return records, nil
@@ -151,8 +174,8 @@ func (m *MXLookup) Lookup(ctx context.Context, domain string) ([]*MXRecord, erro
 // This avoids the mirror-image bugs of keying on MX presence alone: a domain
 // with only an A record is deliverable (not a hard bounce), and a nonexistent
 // domain is permanent (not an endless retry).
-func (m *MXLookup) lookupDNS(ctx context.Context, domain string) ([]*MXRecord, error) {
-	mxRecords, err := m.dnsResolver.LookupMX(ctx, domain)
+func (m *MXLookup) lookupDNS(ctx context.Context, resolver *DNSResolver, domain string) ([]*MXRecord, error) {
+	mxRecords, err := resolver.LookupMX(ctx, domain)
 	if err != nil {
 		if !isDNSNotFound(err) {
 			// SERVFAIL, timeout, network — transient; keep retryable.
@@ -175,7 +198,7 @@ func (m *MXLookup) lookupDNS(ctx context.Context, domain string) ([]*MXRecord, e
 
 	// No MX records. RFC 5321 §5.1: the domain's own A/AAAA record acts as an
 	// implicit MX of preference 0.
-	addrs, err := m.dnsResolver.LookupHost(ctx, domain)
+	addrs, err := resolver.LookupHost(ctx, domain)
 	if err != nil {
 		if isDNSNotFound(err) {
 			// Neither MX nor address records: the domain does not exist or has no
@@ -245,12 +268,11 @@ func (m *MXLookup) InvalidateCache(domain string) {
 	m.logger.Debug("cache invalidated", "domain", domain)
 }
 
-// ReloadConfig updates DNS resolver configuration during a hot reload.
+// ReloadConfig updates DNS resolver configuration during a hot reload. It is safe
+// to call during lookups: those already running finish with the old settings.
 func (m *MXLookup) ReloadConfig(dnsCfg *config.DNSConfig) {
 	m.logger.Info("reloading DNS resolver configuration")
-	m.cacheTTL = time.Duration(dnsCfg.CacheTTLSeconds) * time.Second
-	m.negativeTTL = time.Duration(dnsCfg.CacheNegativeTTLSeconds) * time.Second
-	m.dnsResolver = NewDNSResolver(dnsCfg, m.logger)
+	m.settings.Store(newDNSSettings(dnsCfg, m.logger))
 }
 
 // CleanupExpiredCache iterates over the map and removes expired entries.
