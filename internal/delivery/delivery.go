@@ -175,7 +175,7 @@ func NewDeliverer(config *config.OutboundConfig, expandedIPs *config.ExpandedSou
 	// Look up EHLO names before the first delivery, so that source IPs do not
 	// start with hello_hostname and switch to their PTR name moments later.
 	if config.HelloFromPTR {
-		d.helloNames.enable(mxLookup.dnsResolver)
+		d.helloNames.enable(mxLookup.resolver())
 		d.helloNames.waitFirst(helloStartupWait)
 	}
 
@@ -297,7 +297,7 @@ func (d *Deliverer) ReloadConfig(cfg *config.OutboundConfig) {
 	defer d.configMu.Unlock()
 	d.config = cfg
 	if cfg.HelloFromPTR {
-		d.helloNames.enable(d.mxLookup.dnsResolver)
+		d.helloNames.enable(d.mxLookup.resolver())
 	} else {
 		d.helloNames.disable()
 	}
@@ -735,8 +735,10 @@ func (d *Deliverer) DeliverMessage(ctx context.Context, from, to string, message
 // resolver used for MX lookups (honoring [dns] resolvers), read at call time so
 // hot reloads are picked up. Falls back to the system's default resolver.
 func (d *Deliverer) dkimTXTResolver() dkim.TXTResolver {
-	if d.mxLookup != nil && d.mxLookup.dnsResolver != nil {
-		return d.mxLookup.dnsResolver
+	if d.mxLookup != nil {
+		if resolver := d.mxLookup.resolver(); resolver != nil {
+			return resolver
+		}
 	}
 	return net.DefaultResolver
 }
@@ -745,7 +747,7 @@ func (d *Deliverer) dkimTXTResolver() dkim.TXTResolver {
 // Returns the resolved IPs and whether IPv4/IPv6 addresses were found.
 // On DNS error, returns nil IPs with hasIPv4=false, hasIPv6=false and the error.
 func (d *Deliverer) resolveMXHost(ctx context.Context, logger *slog.Logger, mxHost string) (mxIPs []string, hasIPv4, hasIPv6 bool, err error) {
-	mxIPs, err = d.mxLookup.dnsResolver.LookupHost(ctx, mxHost)
+	mxIPs, err = d.mxLookup.resolver().LookupHost(ctx, mxHost)
 	if err != nil {
 		logger.Debug("failed to resolve MX host", "mx", mxHost, "error", err)
 		return nil, false, false, err
