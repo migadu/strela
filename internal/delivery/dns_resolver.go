@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"strela/internal/config"
+	"strela/internal/recovery"
 )
 
 // DNSResolver handles DNS queries with custom resolvers, round-robin distribution,
@@ -173,10 +174,9 @@ func (d *DNSResolver) LookupHost(ctx context.Context, host string) ([]string, er
 	return addrs, nil
 }
 
-// helloNetResolver gives each EHLO lookup its own DNS sockets. A resolver can
-// otherwise leave a read running until its deadline after a config reload,
-// even after LookupIP has returned. Use the Go resolver so Dial also sees
-// queries to the system nameservers when no custom servers are configured.
+// helloNetResolver preserves the system's resolver selection unless custom
+// servers are configured. If Go handles the query, keep its sockets private
+// so a reload can close them without interrupting unrelated lookups.
 func (d *DNSResolver) helloNetResolver(ctx context.Context, name string) *net.Resolver {
 	base := d.netResolver(name)
 	dial := base.Dial
@@ -184,13 +184,19 @@ func (d *DNSResolver) helloNetResolver(ctx context.Context, name string) *net.Re
 		dial = (&net.Dialer{}).DialContext
 	}
 	return &net.Resolver{
-		PreferGo:     true,
+		PreferGo:     base.PreferGo,
 		StrictErrors: base.StrictErrors,
 		Dial: func(dialCtx context.Context, network, server string) (net.Conn, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			conn, err := dial(dialCtx, network, server)
+			// The system lookup may be detached from ctx. Keep the DNS
+			// attempt's deadline and also cancel a pending dial on reload.
+			connectCtx, cancel := context.WithCancel(dialCtx)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			conn, err := dial(connectCtx, network, server)
 			if err != nil {
 				return nil, err
 			}
@@ -201,14 +207,63 @@ func (d *DNSResolver) helloNetResolver(ctx context.Context, name string) *net.Re
 	}
 }
 
+// A native resolver call can outlive its caller. Share this limit across
+// resolver replacements so repeated reloads cannot accumulate blocked calls.
+var helloSystemSlots = make(chan struct{}, helloLookupWorkers)
+
+// lookupHelloDNS applies one deadline to waiting for a slot and resolving.
+// Only a resolver that prefers Go is guaranteed to use the cancelable dialer.
+func lookupHelloDNS[T any](ctx context.Context, d *DNSResolver, name string,
+	lookup func(context.Context, *net.Resolver) (T, error),
+) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	r := d.helloNetResolver(ctx, name)
+	if r.PreferGo {
+		return lookup(ctx, r)
+	}
+
+	var zero T
+	select {
+	case helloSystemSlots <- struct{}{}:
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+
+	// Passing a cancelable context to a native lookup would let Go return
+	// while libc is still blocked. Keep the slot until the real call ends,
+	// but let the refresh stop waiting as soon as it is canceled or times out.
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	recovery.SafeGo(d.logger, "hello-system-lookup", func() {
+		defer func() { <-helloSystemSlots }()
+		if ctx.Err() != nil {
+			return
+		}
+		value, err := lookup(context.WithoutCancel(ctx), r)
+		done <- result{value, err}
+	})
+	select {
+	case res := <-done:
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return res.value, res.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}
+
 // LookupIP performs an address lookup for one address family ("ip4" for A, "ip6"
 // for AAAA) with timeout and custom resolver support. Unlike LookupHost, it does
 // not hide a failed lookup in one family behind a successful one in the other.
 func (d *DNSResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
-	timeoutCtx, cancel := context.WithTimeout(ctx, d.timeout)
-	defer cancel()
-
-	ips, err := d.helloNetResolver(timeoutCtx, host).LookupIP(timeoutCtx, network, host)
+	ips, err := lookupHelloDNS(ctx, d, host, func(ctx context.Context, r *net.Resolver) ([]net.IP, error) {
+		return r.LookupIP(ctx, network, host)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%s lookup failed: %w", network, d.resolverError(err))
 	}
@@ -217,13 +272,11 @@ func (d *DNSResolver) LookupIP(ctx context.Context, network, host string) ([]net
 }
 
 // LookupAddr performs a reverse (PTR) lookup for an IP address with timeout and
-// custom resolver support. Names of the address in /etc/hosts take precedence
-// over DNS.
+// custom resolver support. With system DNS the OS determines lookup order.
 func (d *DNSResolver) LookupAddr(ctx context.Context, ip string) ([]string, error) {
-	timeoutCtx, cancel := context.WithTimeout(ctx, d.timeout)
-	defer cancel()
-
-	names, err := d.helloNetResolver(timeoutCtx, ip).LookupAddr(timeoutCtx, ip)
+	names, err := lookupHelloDNS(ctx, d, ip, func(ctx context.Context, r *net.Resolver) ([]string, error) {
+		return r.LookupAddr(ctx, ip)
+	})
 	// If some of the records are malformed, the valid ones are returned along
 	// with an error.
 	if err != nil && len(names) == 0 {

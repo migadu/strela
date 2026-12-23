@@ -512,6 +512,90 @@ func TestHelloNamesReloadWithAllWorkersBlocked(t *testing.T) {
 	waitForHello(t, "all DNS workers to exit", func() bool { return len(h.slots) == 0 })
 }
 
+func TestHelloNetResolverRespectsSystemPreference(t *testing.T) {
+	system := NewDNSResolver(&config.DNSConfig{}, discardLogger())
+	r := system.helloNetResolver(t.Context(), "out.example.com.")
+	if r.PreferGo != net.DefaultResolver.PreferGo || r.StrictErrors != net.DefaultResolver.StrictErrors {
+		t.Fatalf("system DNS settings overridden: PreferGo=%v, StrictErrors=%v", r.PreferGo, r.StrictErrors)
+	}
+	if r == net.DefaultResolver || r.Dial == nil {
+		t.Fatal("Go DNS queries must still use private, cancelable sockets")
+	}
+	custom := NewDNSResolver(&config.DNSConfig{Resolvers: []string{"127.0.0.1:53"}}, discardLogger())
+	if !custom.helloNetResolver(t.Context(), "out.example.com.").PreferGo {
+		t.Fatal("custom DNS must use the configured dialer")
+	}
+}
+
+// Simulate native queries that keep running after each reload. A replacement
+// resolver must account for those calls even though their callers have left.
+func TestHelloSystemLookupsStayBoundedAcrossReloads(t *testing.T) {
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	defer func() {
+		close(release)
+		waitForHello(t, "native calls to release their slots", func() bool { return len(helloSystemSlots) == 0 })
+	}()
+	blocked := func(ctx context.Context, _ *net.Resolver) (string, error) {
+		started <- ctx
+		<-release
+		return "stale.example.com", nil
+	}
+
+	for i := range helloLookupWorkers {
+		ctx, cancel := context.WithCancel(t.Context())
+		d := NewDNSResolver(&config.DNSConfig{TimeoutSeconds: 5}, discardLogger())
+		done := make(chan error, 1)
+		go func() {
+			_, err := lookupHelloDNS(ctx, d, "192.0.2.1", blocked)
+			done <- err
+		}()
+		select {
+		case inner := <-started:
+			cancel()
+			if inner.Done() != nil {
+				t.Fatal("canceling the caller could release a native slot before the call returns")
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("native lookup %d did not start", i+1)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled caller returned %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("caller still waiting on native lookup after reload")
+		}
+	}
+
+	system := NewDNSResolver(&config.DNSConfig{TimeoutSeconds: 5}, discardLogger())
+	system.timeout = 50 * time.Millisecond
+	if _, err := system.LookupAddr(t.Context(), "127.0.0.1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PTR lookup should time out waiting for a native slot, got %v", err)
+	}
+	if _, err := system.LookupIP(t.Context(), "ip4", "127.0.0.1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("forward lookup should time out waiting for a native slot, got %v", err)
+	}
+
+	// Explicit DNS servers are independent of blocked OS calls.
+	srv := &fakeDNSServer{records: map[string][]dnsmessage.ResourceBody{
+		"new.strela-test.invalid.": {&dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}}},
+	}}
+	srv.start(t)
+	custom := newTXTTestResolver(srv.addr)
+	if ips, err := custom.LookupIP(t.Context(), "ip4", "new.strela-test.invalid."); err != nil || len(ips) != 1 {
+		t.Fatalf("custom resolver blocked by native calls: %v, %v", ips, err)
+	}
+
+	release <- struct{}{}
+	system.timeout = 2 * time.Second
+	if ips, err := system.LookupIP(t.Context(), "ip4", "127.0.0.1"); err != nil || len(ips) != 1 {
+		t.Fatalf("system lookup did not recover after a slot opened: %v, %v", ips, err)
+	}
+}
+
 // LookupIP can return on cancellation while a background read is still
 // blocked. Observe the socket from the server side for both query types.
 func TestHelloDNSCancellationClosesTCP(t *testing.T) {
