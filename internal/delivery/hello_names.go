@@ -177,6 +177,7 @@ func (h *helloNames) refresh(ctx context.Context, resolver helloResolver, source
 	var (
 		resultMu    sync.Mutex // protects the fields below
 		confirmed   int
+		fallbacks   int
 		unconfirmed []string
 		failed      []string
 		lastErr     error
@@ -201,13 +202,22 @@ feed:
 			if ctx.Err() != nil {
 				return
 			}
-			name, err := lookupHelloName(ctx, resolver, ip, current)
+			checkResolver := resolver
+			usedFallback := false
+			if dns, ok := resolver.(*DNSResolver); ok {
+				selected := dns.forHelloCheck()
+				checkResolver, usedFallback = selected, selected != dns
+			}
+			name, err := lookupHelloName(ctx, checkResolver, ip, current)
 			if name != current {
 				h.set(ctx, ip, name)
 			}
 
 			resultMu.Lock()
 			defer resultMu.Unlock()
+			if usedFallback {
+				fallbacks++
+			}
 			switch {
 			case err != nil:
 				failed = append(failed, ip)
@@ -227,6 +237,10 @@ feed:
 
 	h.logger.Info("looked up PTR names of source IPs for EHLO",
 		"confirmed", confirmed, "unconfirmed", len(unconfirmed), "failed", len(failed))
+	if fallbacks > 0 {
+		h.logger.Warn("all native DNS calls exceeded their timeouts, used Go DNS for EHLO",
+			"source_ip_count", fallbacks)
+	}
 	if len(unconfirmed) > 0 {
 		h.logger.Warn("source IPs without a PTR name that resolves back to them, using hello_hostname",
 			"count", len(unconfirmed), "source_ips", logSample(unconfirmed))

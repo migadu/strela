@@ -527,15 +527,15 @@ func TestHelloNetResolverRespectsSystemPreference(t *testing.T) {
 	}
 }
 
-// Simulate native queries that keep running after each reload. A replacement
-// resolver must account for those calls even though their callers have left.
-func TestHelloSystemLookupsStayBoundedAcrossReloads(t *testing.T) {
+// Simulate native queries that keep running after each reload.
+func blockHelloSystemLookups(t *testing.T, timeout time.Duration) chan struct{} {
+	t.Helper()
 	started := make(chan context.Context, 1)
 	release := make(chan struct{})
-	defer func() {
+	t.Cleanup(func() {
 		close(release)
 		waitForHello(t, "native calls to release their slots", func() bool { return len(helloSystemSlots) == 0 })
-	}()
+	})
 	blocked := func(ctx context.Context, _ *net.Resolver) (string, error) {
 		started <- ctx
 		<-release
@@ -545,6 +545,7 @@ func TestHelloSystemLookupsStayBoundedAcrossReloads(t *testing.T) {
 	for i := range helloLookupWorkers {
 		ctx, cancel := context.WithCancel(t.Context())
 		d := NewDNSResolver(&config.DNSConfig{TimeoutSeconds: 5}, discardLogger())
+		d.timeout = timeout
 		done := make(chan error, 1)
 		go func() {
 			_, err := lookupHelloDNS(ctx, d, "192.0.2.1", blocked)
@@ -570,7 +571,15 @@ func TestHelloSystemLookupsStayBoundedAcrossReloads(t *testing.T) {
 		}
 	}
 
+	return release
+}
+
+func TestHelloSystemLookupsStayBoundedAcrossReloads(t *testing.T) {
+	release := blockHelloSystemLookups(t, 5*time.Second)
 	system := NewDNSResolver(&config.DNSConfig{TimeoutSeconds: 5}, discardLogger())
+	if system.forHelloCheck() != system {
+		t.Fatal("switched away from native DNS before the blocked queries exceeded their timeouts")
+	}
 	system.timeout = 50 * time.Millisecond
 	if _, err := system.LookupAddr(t.Context(), "127.0.0.1"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("PTR lookup should time out waiting for a native slot, got %v", err)
@@ -593,6 +602,42 @@ func TestHelloSystemLookupsStayBoundedAcrossReloads(t *testing.T) {
 	system.timeout = 2 * time.Second
 	if ips, err := system.LookupIP(t.Context(), "ip4", "127.0.0.1"); err != nil || len(ips) != 1 {
 		t.Fatalf("system lookup did not recover after a slot opened: %v, %v", ips, err)
+	}
+}
+
+func TestHelloRefreshWithStuckSystemResolver(t *testing.T) {
+	const ip = "192.0.2.1"
+	srv := &fakeDNSServer{records: map[string][]dnsmessage.ResourceBody{
+		mustReverseName(t, ip):     {&dnsmessage.PTRResource{PTR: dnsmessage.MustNewName("new.strela-test.invalid.")}},
+		"new.strela-test.invalid.": {&dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}}},
+	}}
+	srv.start(t)
+	release := blockHelloSystemLookups(t, 100*time.Millisecond)
+	resolver := NewDNSResolver(&config.DNSConfig{TimeoutSeconds: 1}, discardLogger())
+	resolver.system = &net.Resolver{Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.addr)
+	}}
+	h := newHelloNames([]string{ip}, discardLogger())
+	t.Cleanup(h.stop)
+	h.set(t.Context(), ip, "old.example.com")
+	waitForHello(t, "all native calls to exceed their timeouts", func() bool { return resolver.forHelloCheck() != resolver })
+	if failed := h.refresh(t.Context(), resolver, h.sourceIPs); len(failed) != 0 || h.get(ip) != "new.strela-test.invalid" {
+		t.Fatalf("stuck native calls blocked refresh: name = %q, failed = %v", h.get(ip), failed)
+	}
+	if n := srv.udpQueries.Load() + srv.tcpQueries.Load(); n != 2 {
+		t.Errorf("expected PTR and forward lookup, got %d queries", n)
+	}
+	if n := len(helloSystemSlots); n != helloLookupWorkers {
+		t.Fatalf("lost track of stuck calls: got %d, want %d", n, helloLookupWorkers)
+	}
+	custom := newTXTTestResolver(srv.addr)
+	if custom.forHelloCheck() != custom {
+		t.Fatal("native exhaustion overrode the configured DNS servers")
+	}
+	release <- struct{}{}
+	waitForHello(t, "one native slot to open", func() bool { return len(helloSystemSlots) < helloLookupWorkers })
+	if resolver.forHelloCheck() != resolver {
+		t.Fatal("failed to return to native DNS when a slot opened")
 	}
 }
 
