@@ -189,6 +189,7 @@ func TestLookupHelloName(t *testing.T) {
 				addrs: map[string][]string{"ip4 b.example.com.": {ip}},
 				errs:  map[string]error{"ip4 c.example.com.": errHelloServfail},
 			},
+			want:    "c.example.com",
 			wantErr: true,
 		},
 		{
@@ -298,6 +299,38 @@ func TestHelloNamesRefresh(t *testing.T) {
 	h.set(&fakeHelloResolver{}, ip, "stale.example.com")
 	if got := h.get(ip); got != "" {
 		t.Errorf("stale result stored: %q", got)
+	}
+}
+
+func TestHelloNamesRetryAfterInvalidation(t *testing.T) {
+	const ip = "192.0.2.1"
+	for _, tt := range []struct {
+		name string
+		ptrs []string
+	}{
+		{"PTR removed", []string{"new.example.com."}},
+		{"old name resolves elsewhere", []string{"old.example.com.", "new.example.com."}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fakeHelloResolver{
+				ptr:   map[string][]string{ip: tt.ptrs},
+				addrs: map[string][]string{"ip4 old.example.com.": {"192.0.2.2"}, "ip4 new.example.com.": {ip}},
+				errs:  map[string]error{"ip4 new.example.com.": errHelloServfail},
+			}
+			h := newHelloNames([]string{ip}, discardLogger())
+			t.Cleanup(h.stop)
+			h.resolver = r
+			h.set(r, ip, "old.example.com")
+			failed := h.refresh(h.sourceIPs)
+			if got := h.get(ip); got != "" || !slices.Equal(failed, []string{ip}) {
+				t.Errorf("after invalidation: name = %q, failed = %v, want fallback and retry", got, failed)
+			}
+			r.setErr("ip4 new.example.com.", nil)
+			h.refresh(failed)
+			if got := h.get(ip); got != "new.example.com" {
+				t.Errorf("after retry: name = %q, want new.example.com", got)
+			}
+		})
 	}
 }
 

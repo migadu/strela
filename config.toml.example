@@ -141,7 +141,8 @@ hello_from_ptr = false                      # Greet with the PTR name of the sou
                                             # otherwise, for LMTP, and when no source IP is configured,
                                             # hello_hostname is sent.
                                             # Looked up at startup, on reload (SIGHUP) and hourly, never
-                                            # during a delivery. If DNS fails, the last name is kept.
+                                            # during a delivery. A temporary failure keeps the last name
+                                            # unless DNS has already ruled it out.
 
 # v2.0.7 TOTAL DELIVERY TIMEOUT - CRITICAL SETTING
 max_total_delivery_seconds = 200            # HARD CAP for entire delivery operation across ALL attempts

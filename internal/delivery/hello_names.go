@@ -42,8 +42,7 @@ type helloResolver interface {
 // A name is only used if it is forward-confirmed: it must resolve back to the
 // same source IP. Lookups never happen during a delivery; they run at startup,
 // on config reload and periodically in the background. A transient DNS failure
-// keeps the last confirmed name, so a source IP does not alternate between two
-// EHLO names, which receivers treat as suspicious.
+// keeps the last confirmed name unless DNS has already ruled it out.
 type helloNames struct {
 	logger    *slog.Logger
 	sourceIPs []string
@@ -206,8 +205,9 @@ feed:
 				<-slots
 				wg.Done()
 			}()
-			name, err := lookupHelloName(h.ctx, resolver, ip, h.get(ip))
-			if err == nil {
+			current := h.get(ip)
+			name, err := lookupHelloName(h.ctx, resolver, ip, current)
+			if name != current {
 				h.set(resolver, ip, name)
 			}
 
@@ -237,7 +237,7 @@ feed:
 			"count", len(unconfirmed), "source_ips", logSample(unconfirmed))
 	}
 	if len(failed) > 0 {
-		h.logger.Warn("PTR lookup failed for source IPs, keeping their current EHLO name",
+		h.logger.Warn("could not confirm PTR names for source IPs, retrying",
 			"count", len(failed), "source_ips", logSample(failed),
 			"retry_in", h.retryInterval.String(), "last_error", lastErr)
 	}
@@ -267,10 +267,10 @@ func (h *helloNames) set(resolver helloResolver, sourceIP, name string) {
 	}
 }
 
-// lookupHelloName returns the PTR name of sourceIP that resolves back to it.
-// It returns "" if there is definitely no such name, and an error if DNS did not
-// give a definite answer. With several matching PTR names, current is preferred
-// so that the choice does not depend on the order of the DNS answer.
+// lookupHelloName returns the name to use ("" for hello_hostname) and an error
+// if the lookup needs a retry. Keep current on a transient failure unless DNS
+// has already ruled it out. Prefer it when several PTR names match so that the
+// choice does not depend on the order of the DNS answer.
 func lookupHelloName(ctx context.Context, resolver helloResolver, sourceIP, current string) (string, error) {
 	addr, err := netip.ParseAddr(sourceIP)
 	if err != nil {
@@ -288,7 +288,7 @@ func lookupHelloName(ctx context.Context, resolver helloResolver, sourceIP, curr
 		if isDNSNotFound(err) {
 			return "", nil
 		}
-		return "", err
+		return current, err
 	}
 
 	var candidates []string
@@ -324,7 +324,7 @@ func lookupHelloName(ctx context.Context, resolver helloResolver, sourceIP, curr
 				continue
 			}
 			if name == current {
-				return "", err // do not switch to another name over a DNS hiccup
+				return current, err
 			}
 			transientErr = err
 			continue
@@ -335,6 +335,8 @@ func lookupHelloName(ctx context.Context, resolver helloResolver, sourceIP, curr
 			}
 		}
 	}
+	// The current name was absent or failed its forward check definitively.
+	// A transient failure for another candidate only affects the retry.
 	return "", transientErr
 }
 
