@@ -18,17 +18,27 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// fakeDNSServer is a minimal DNS server on 127.0.0.1 that answers TXT queries
-// over UDP and TCP on the same port. Names it does not know get NXDOMAIN.
+// fakeDNSServer is a minimal DNS server on 127.0.0.1 that answers TXT, PTR, A and
+// AAAA queries over UDP and TCP on the same port. Names it does not know get
+// NXDOMAIN.
 type fakeDNSServer struct {
 	addr        string
-	txt         map[string][]string // FQDN (lowercase, trailing dot) -> strings of one TXT record
-	truncateUDP bool                // answer UDP queries with the TC bit set and no records
+	txt         map[string][]string                  // FQDN (lowercase, trailing dot) -> strings of one TXT record
+	truncateUDP bool                                 // answer UDP queries with the TC bit set and no records
+	records     map[string][]dnsmessage.ResourceBody // FQDN -> PTR, A and AAAA records
+	servfail    map[dnsmessage.Type]bool             // query types answered with SERVFAIL
 	udpQueries  atomic.Int32
 	tcpQueries  atomic.Int32
 }
 
 func startFakeDNSServer(t *testing.T, txt map[string][]string, truncateUDP bool) *fakeDNSServer {
+	t.Helper()
+	s := &fakeDNSServer{txt: txt, truncateUDP: truncateUDP}
+	s.start(t)
+	return s
+}
+
+func (s *fakeDNSServer) start(t *testing.T) {
 	t.Helper()
 
 	// UDP and TCP must share a port, so pick a free UDP port and retry if the
@@ -52,11 +62,7 @@ func startFakeDNSServer(t *testing.T, txt map[string][]string, truncateUDP bool)
 		t.Fatal("Failed to find a port free on both UDP and TCP")
 	}
 
-	s := &fakeDNSServer{
-		addr:        pc.LocalAddr().String(),
-		txt:         txt,
-		truncateUDP: truncateUDP,
-	}
+	s.addr = pc.LocalAddr().String()
 	t.Cleanup(func() {
 		pc.Close()
 		ln.Close()
@@ -64,7 +70,6 @@ func startFakeDNSServer(t *testing.T, txt map[string][]string, truncateUDP bool)
 
 	go s.serveUDP(pc)
 	go s.serveTCP(ln)
-	return s
 }
 
 func (s *fakeDNSServer) serveUDP(pc net.PacketConn) {
@@ -139,8 +144,21 @@ func (s *fakeDNSServer) respond(query []byte, overUDP bool) []byte {
 		Questions: []dnsmessage.Question{q},
 	}
 
-	record, found := s.txt[strings.ToLower(q.Name.String())]
+	name := strings.ToLower(q.Name.String())
+	record, found := s.txt[name]
+	bodies, foundBodies := s.records[name]
 	switch {
+	case s.servfail[q.Type]:
+		resp.Header.RCode = dnsmessage.RCodeServerFailure
+	case foundBodies:
+		for _, body := range bodies {
+			if recordType(body) == q.Type {
+				resp.Answers = append(resp.Answers, dnsmessage.Resource{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   body,
+				})
+			}
+		}
 	case !found:
 		resp.Header.RCode = dnsmessage.RCodeNameError
 	case q.Type != dnsmessage.TypeTXT:
@@ -164,6 +182,19 @@ func (s *fakeDNSServer) respond(query []byte, overUDP bool) []byte {
 		return nil
 	}
 	return packed
+}
+
+func recordType(body dnsmessage.ResourceBody) dnsmessage.Type {
+	switch body.(type) {
+	case *dnsmessage.PTRResource:
+		return dnsmessage.TypePTR
+	case *dnsmessage.AResource:
+		return dnsmessage.TypeA
+	case *dnsmessage.AAAAResource:
+		return dnsmessage.TypeAAAA
+	default:
+		return 0
+	}
 }
 
 func newTXTTestResolver(resolvers ...string) *DNSResolver {

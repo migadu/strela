@@ -136,6 +136,13 @@ data_termination_timeout_seconds = 600      # Wait for the reply after the messa
 lmtp_timeout_seconds = 60                   # LMTP command timeout for MAIL/RCPT/DATA commands
 connection_pool_ttl_seconds = 5             # Max time to keep idle connection for reuse
 hello_hostname = "mail.example.com"         # Hostname for EHLO greeting (default: system hostname)
+hello_from_ptr = false                      # Greet with the PTR name of the source IP instead (default: false)
+                                            # Used only if the name resolves back to that source IP;
+                                            # otherwise, for LMTP, and when no source IP is configured,
+                                            # hello_hostname is sent.
+                                            # Looked up at startup, on reload (SIGHUP) and hourly, never
+                                            # during a delivery. A temporary failure keeps the last name
+                                            # unless DNS has already ruled it out.
 
 # v2.0.7 TOTAL DELIVERY TIMEOUT - CRITICAL SETTING
 max_total_delivery_seconds = 200            # HARD CAP for entire delivery operation across ALL attempts

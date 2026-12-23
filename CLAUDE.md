@@ -191,7 +191,14 @@ Return JSON response immediately:
     - `go.mod` sets `godebug x509negativeserial=1`: Go 1.23+ otherwise refuses to parse MX
       certificates with a negative serial (even with skip-verify), failing STARTTLS on every MX
     - **IPv6/IPv4 Logic**: Tries preferred IP version first, falls back to other if available
-  - `dns_resolver.go`: Custom DNS resolver (MX, A/AAAA, TXT) with round-robin, UDP→TCP fallback
+  - `dns_resolver.go`: Custom DNS resolver (MX, A/AAAA, PTR, TXT) with round-robin, UDP→TCP fallback
+  - `hello_names.go`: EHLO name per source IP from its PTR record (`hello_from_ptr`, off by default)
+    - Only forward-confirmed names are used (PTR name must resolve back to the source IP); otherwise,
+      for LMTP, and when no source IP is bound, `hello_hostname` is sent. Private source IPs are skipped.
+    - Never looked up during a delivery: at startup (waits max. 10s), on SIGHUP and hourly in the background.
+      Source IPs that failed transiently are retried every minute.
+    - A transient DNS failure keeps the last name; only a definite answer changes or removes it, so a
+      source IP does not alternate between EHLO names.
   - `mx_lookup.go`: In-memory MX record caching with TTL
   - `ip_rotator.go`: IPv4/IPv6 source IP pools with selection strategies (round-robin, random, hash-domain)
   - `ip_reputation.go`: In-memory IP reputation tracking (per-IP version)
@@ -314,6 +321,7 @@ Trigger with: `kill -HUP <pid>` or `systemctl reload strela`
 - Source IPs (`source_ips_v4`, `source_ips_v6`)
 - IP preference (`prefer_ipv6`)
 - IP selection strategy (`source_ip_selection`)
+- EHLO name (`hello_hostname`, `hello_from_ptr`) - a reload also looks up the PTR names again
 - Rate limits (`per_domain_interval_seconds`)
 - DNS settings (resolvers, cache TTL)
 - TLS certificates (file-based auto-reload)
@@ -729,6 +737,10 @@ All background cleanup goroutines use `recovery.SafeGo()` for panic protection:
 4. **IP Reputation Tracker** (`delivery.go`):
    - Runs every hour
    - Cleans up old degraded IP entries
+
+5. **EHLO Names** (`hello_names.go`, only with `hello_from_ptr`):
+   - Runs every hour (every minute for source IPs whose lookup failed)
+   - Looks up the PTR names of all source IPs again
 
 ### Graceful Shutdown Sequence
 When receiving SIGINT/SIGTERM:

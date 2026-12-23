@@ -173,6 +173,38 @@ func (d *DNSResolver) LookupHost(ctx context.Context, host string) ([]string, er
 	return addrs, nil
 }
 
+// LookupIP performs an address lookup for one address family ("ip4" for A, "ip6"
+// for AAAA) with timeout and custom resolver support. Unlike LookupHost, it does
+// not hide a failed lookup in one family behind a successful one in the other.
+func (d *DNSResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+
+	ips, err := d.netResolver(host).LookupIP(timeoutCtx, network, host)
+	if err != nil {
+		return nil, fmt.Errorf("%s lookup failed: %w", network, d.resolverError(err))
+	}
+
+	return ips, nil
+}
+
+// LookupAddr performs a reverse (PTR) lookup for an IP address with timeout and
+// custom resolver support. Names of the address in /etc/hosts take precedence
+// over DNS.
+func (d *DNSResolver) LookupAddr(ctx context.Context, ip string) ([]string, error) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+
+	names, err := d.netResolver(ip).LookupAddr(timeoutCtx, ip)
+	// If some of the records are malformed, the valid ones are returned along
+	// with an error.
+	if err != nil && len(names) == 0 {
+		return nil, fmt.Errorf("PTR lookup failed: %w", d.resolverError(err))
+	}
+
+	return names, nil
+}
+
 // LookupTXT performs TXT record lookup with timeout and custom resolver support.
 // Like LookupMX and LookupHost, it goes through the configured DNS servers (or the
 // system's default resolver when none are configured). It is used for DKIM record
